@@ -269,6 +269,30 @@ static struct gl_cached_state gl_state;
 static bool copy_image_support = 0;
 static struct gl_program_uniforms program_uniforms[MAX_UNIFORMS][MAX_UNIFORMS];
 static struct gl_framebuffers* framebuffers[MAX_FRAMEBUFFERS];
+/* Exclusive upper bound on the non-NULL slots, including the frontend FBO. */
+static GLuint framebuffers_end;
+
+static bool framebuffer_cached(GLuint id)
+{
+   return id < framebuffers_end && framebuffers[id] != NULL;
+}
+
+static struct gl_framebuffers *cache_framebuffer(GLuint id, bool reset)
+{
+   if (id >= MAX_FRAMEBUFFERS)
+      return NULL;
+
+   if (!framebuffers[id]) {
+      framebuffers[id] = (struct gl_framebuffers*)calloc(1, sizeof(struct gl_framebuffers));
+      if (!framebuffers[id])
+         return NULL;
+      if (id >= framebuffers_end)
+         framebuffers_end = id + 1;
+   } else if (reset)
+      memset(framebuffers[id], 0, sizeof(struct gl_framebuffers));
+
+   return framebuffers[id];
+}
 
 static GLenum active_texture;
 static int window_first = 0;
@@ -986,7 +1010,7 @@ void rglFramebufferTexture2D(GLenum target, GLenum attachment,
    else if (target == GL_READ_FRAMEBUFFER)
       type = 1;
 #endif
-   if (gl_state.framebuf[type].desired_location < MAX_FRAMEBUFFERS) {
+   if (framebuffer_cached(gl_state.framebuf[type].desired_location)) {
       framebuffers[gl_state.framebuf[type].desired_location]->target = textarget;
       if (attachment == GL_COLOR_ATTACHMENT0) {
          if (framebuffers[gl_state.framebuf[type].desired_location]->color_attachment != texture) {
@@ -1083,6 +1107,8 @@ void rglDeleteFramebuffers(GLsizei n, const GLuint *_framebuffers)
             gl_state.framebuf[p].location = 0;
       }
    }
+   while (framebuffers_end && !framebuffers[framebuffers_end - 1])
+      --framebuffers_end;
    glDeleteFramebuffers(n, _framebuffers);
 }
 
@@ -1091,13 +1117,14 @@ void rglDeleteTextures(GLsizei n, const GLuint *textures)
 #ifdef GLSM_DEBUG
    log_cb(RETRO_LOG_INFO, "glDeleteTextures.\n");
 #endif
-   int i, p;
+   int i;
+   GLuint p;
    for (i = 0; i < n; ++i) {
       if (textures[i] == gl_state.bind_textures.ids[active_texture]) {
          gl_state.bind_textures.ids[active_texture] = 0;
          gl_state.bind_textures.target[active_texture] = GL_TEXTURE_2D;
       }
-      for (p = 0; p < MAX_FRAMEBUFFERS; ++p) {
+      for (p = 0; p < framebuffers_end; ++p) {
          if (framebuffers[p] != NULL) {
             if (framebuffers[p]->color_attachment == textures[i])
                framebuffers[p]->color_attachment = 0;
@@ -1219,7 +1246,7 @@ void rglFramebufferRenderbuffer(GLenum target, GLenum attachment,
    else if (target == GL_READ_FRAMEBUFFER)
       type = 1;
 #endif
-   if (gl_state.framebuf[type].desired_location < MAX_FRAMEBUFFERS) {
+   if (framebuffer_cached(gl_state.framebuf[type].desired_location)) {
       framebuffers[gl_state.framebuf[type].desired_location]->target = renderbuffertarget;
       if (attachment == GL_COLOR_ATTACHMENT0) {
          if (framebuffers[gl_state.framebuf[type].desired_location]->color_attachment != renderbuffer) {
@@ -2278,10 +2305,8 @@ void rglGenFramebuffers(GLsizei n, GLuint *ids)
 #endif
    glGenFramebuffers(n, ids);
    int i;
-   for (i = 0; i < n; ++i) {
-      if (ids[i] < MAX_FRAMEBUFFERS)
-         framebuffers[ids[i]] = (struct gl_framebuffers*)calloc(1, sizeof(struct gl_framebuffers));
-   }
+   for (i = 0; i < n; ++i)
+      cache_framebuffer(ids[i], true);
 }
 
 /*
@@ -2322,7 +2347,7 @@ void rglDrawBuffers(GLsizei n, const GLenum *bufs)
    log_cb(RETRO_LOG_INFO, "glDrawBuffers.\n");
 #endif
 #ifndef HAVE_OPENGLES2
-   if (gl_state.framebuf[0].desired_location < MAX_FRAMEBUFFERS) {
+   if (framebuffer_cached(gl_state.framebuf[0].desired_location)) {
       if (framebuffers[gl_state.framebuf[0].desired_location]->draw_buf_set == 0)
       {
          bindFBO(GL_DRAW_FRAMEBUFFER);
@@ -2676,10 +2701,11 @@ void rglBlitFramebuffer(
 #ifndef HAVE_OPENGLES2
    GLuint src_attachment;
    GLuint dst_attachment;
-   const bool good_pointer = gl_state.framebuf[0].desired_location < MAX_FRAMEBUFFERS && gl_state.framebuf[1].desired_location < MAX_FRAMEBUFFERS;
-   const bool good_target = framebuffers[gl_state.framebuf[0].desired_location]->target == framebuffers[gl_state.framebuf[1].desired_location]->target;
+   const bool good_pointer = framebuffer_cached(gl_state.framebuf[0].desired_location) && framebuffer_cached(gl_state.framebuf[1].desired_location);
+   const bool good_target = good_pointer && framebuffers[gl_state.framebuf[0].desired_location]->target == framebuffers[gl_state.framebuf[1].desired_location]->target;
    const bool sameSize = dstX1 - dstX0 == srcX1 - srcX0 && dstY1 - dstY0 == srcY1 - srcY0;
-   if (sameSize && copy_image_support && good_pointer && good_target) {
+   if (sameSize && copy_image_support && good_target &&
+       (mask == GL_COLOR_BUFFER_BIT || mask == GL_DEPTH_BUFFER_BIT)) {
       if (mask == GL_COLOR_BUFFER_BIT) {
          src_attachment = framebuffers[gl_state.framebuf[1].desired_location]->color_attachment;
          dst_attachment = framebuffers[gl_state.framebuf[0].desired_location]->color_attachment;
@@ -3054,15 +3080,16 @@ static void glsm_state_setup(void)
    gl_state.framebuf[1].desired_location        = default_framebuffer;
 
    glBindFramebuffer(GL_FRAMEBUFFER, default_framebuffer);
-   GLint params;
-   if (!resetting_context)
-      framebuffers[default_framebuffer] = (struct gl_framebuffers*)calloc(1, sizeof(struct gl_framebuffers));
-
-   glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &params);
-   framebuffers[default_framebuffer]->color_attachment = params;
-   glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &params);
-   framebuffers[default_framebuffer]->depth_attachment = params;
-   framebuffers[default_framebuffer]->target = GL_TEXTURE_2D;
+   struct gl_framebuffers *fb = cache_framebuffer(default_framebuffer, !resetting_context);
+   if (fb) {
+      GLint params = 0;
+      glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &params);
+      fb->color_attachment = params;
+      params = 0;
+      glGetFramebufferAttachmentParameteriv(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_FRAMEBUFFER_ATTACHMENT_OBJECT_NAME, &params);
+      fb->depth_attachment = params;
+      fb->target = GL_TEXTURE_2D;
+   }
 
    gl_state.cullface.mode               = GL_BACK;
    gl_state.frontface.mode              = GL_CCW;
